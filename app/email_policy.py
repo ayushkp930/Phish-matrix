@@ -19,10 +19,12 @@ DEFINITIONS = {
     "EMAIL_URL_STRUCTURE": ("Link has a structural risk indicator", "link_structure", 18, "MEDIUM", "A sign-in path or short link may be routine. Verify the destination independently."),
     "EMAIL_ROUTE_RISK": ("External mail route with independent fraud evidence", "routing", 16, "HIGH", "Review service delegation, reply routing and gateway logs."),
     "EMAIL_AUTH_CORRELATED": ("Reported authentication failure accompanies deception", "auth", 10, "HIGH", "Confirm the failure in receiving-gateway logs. Forwarding may break authentication."),
+    "EMAIL_LIVE_MALICIOUS_LINK": ("Extracted email link flagged malicious by live reputation", "live_url_reputation", 80, "HIGH", "Verify the URL in an isolated browser or gateway logs before blocking."),
+    "EMAIL_LIVE_SUSPICIOUS_LINK": ("Extracted email link flagged suspicious by live intelligence", "live_url_reputation", 35, "MEDIUM", "Review registration age and live provider evidence for the extracted link."),
 }
 CAPS = {"correlation": 18, "spoof": 45, "identity": 25, "routing": 16, "auth": 10, "email": 70, "artifact": 55,
         "attachment": 55, "payment": 35, "pressure": 28, "mandate": 9, "link_structure": 18,
-        "unicode_context": 0, "obfuscation": 15}
+        "unicode_context": 0, "obfuscation": 15, "live_url_reputation": 80}
 NOTES = {
     "EMAIL_REPLY_TO": "A ticketing provider can receive replies. Confirm its delegation.",
     "EMAIL_ENVELOPE": "Return paths often belong to bounce processors. Verify the service and DKIM alignment.",

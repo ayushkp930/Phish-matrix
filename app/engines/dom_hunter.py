@@ -147,6 +147,48 @@ def inspect_html(html: str, context_url: str | None = None, *, include_elements=
             capture("HTML_INSECURE_PASSWORD", action.hostname)
             findings.append(finding("HTML_INSECURE_PASSWORD", "Submitted HTML", "The form destination uses unencrypted HTTP."))
     visible = soup.get_text(" ", strip=True)
+    # Hidden DOM lure detection (display:none, visibility:hidden, opacity:0, font-size:0 with lure prose)
+    hidden_lure_re = re.compile(r"\b(?:password|verify|account|banking|suspend(?:ed|ion)?|login|sign\s?in|otp|urgent|invoice|payment)\b", re.I)
+    hidden_style_re = re.compile(r"(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?\s*(?:;|$)|font-size\s*:\s*0(?:px|em|rem|%)?\s*(?:;|$))", re.I)
+    for node in soup.find_all(style=True, limit=200):
+        style_val = str(node.get("style") or "")
+        if not hidden_style_re.search(style_val):
+            continue
+        inner = node.get_text(" ", strip=True)
+        if len(inner) >= 25 and hidden_lure_re.search(inner):
+            capture("HTML_HIDDEN_DOM", inner[:120])
+            findings.append(finding("HTML_HIDDEN_DOM", "Submitted HTML", "A hidden DOM element contains credential or urgency lure text."))
+            break
+
+    # data:/base64 HTML or SVG lure URI detection
+    for tag in soup.find_all(["a", "iframe", "embed", "object"], limit=200):
+        attr_val = str(tag.get("href") or tag.get("src") or tag.get("data") or "").strip().lower()
+        if attr_val.startswith(("data:text/html", "data:application/xhtml", "data:image/svg+xml;base64")):
+            capture("HTML_DATA_URI_LURE", attr_val[:90])
+            findings.append(finding("HTML_DATA_URI_LURE", "Submitted HTML", f"Embedded {tag.name} uses a data: HTML/SVG lure URI."))
+            break
+
+    # Obfuscated inline JS indicator (requires >=2 distinct obfuscation cues to avoid minified false positives)
+    for tag in soup.find_all("script", limit=100):
+        if tag.get("src") or tag.get("type", "").lower().split(";")[0].strip() not in {
+            "", "module", "text/javascript", "application/javascript", "application/ecmascript", "text/ecmascript"
+        }:
+            continue
+        script = tag.string or tag.get_text() or ""
+        cues = sum([
+            bool(re.search(r"\beval\s*\(", script)),
+            bool(re.search(r"\bnew\s+Function\s*\(", script)),
+            bool(re.search(r"\batob\s*\(", script)),
+            bool(re.search(r"String\.fromCharCode\s*\(", script)),
+            bool(re.search(r"\bunescape\s*\(", script)),
+            len(re.findall(r"\\x[0-9a-fA-F]{2}", script)) >= 6,
+            bool(re.search(r"['\"][A-Za-z0-9+/=]{120,}['\"]", script)),
+        ])
+        if cues >= 2:
+            capture("HTML_OBFUSCATED_JS", f"{cues} obfuscation indicators")
+            findings.append(finding("HTML_OBFUSCATED_JS", "Submitted HTML", f"Inline script combines {cues} obfuscation indicators."))
+            break
+
     prompt = re.search(r"\b(?:win(?:dows)?\s*\+\s*r|paste\s+(?:the\s+)?command)\b", visible, re.I)
     verification = re.search(r"\b(?:captcha|verify (?:that )?you(?: are|'re) human|human verification|verification step)\b", visible, re.I)
     if prompt:

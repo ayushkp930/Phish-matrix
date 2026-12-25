@@ -56,10 +56,16 @@ def test_all_lookup_keys_use_intended_transport_and_sanitize_results(keys, monke
     visits = set()
 
     def route(request):
+        import base64
         assert request.url.scheme == "https"
         assert "sensitive-path" not in str(request.url)
         assert "private-token" not in str(request.url)
         host = request.url.host
+        if host == "www.virustotal.com" and request.url.path.startswith("/api/v3/urls/"):
+            uid = request.url.path.rsplit("/", 1)[-1]
+            decoded = base64.urlsafe_b64decode((uid + "=" * (-len(uid) % 4)).encode("ascii")).decode("utf-8")
+            assert decoded == "https://example.com/sensitive-path"
+            assert "private-token" not in decoded
         visits.add(host)
         if host == "api.apilayer.net":
             assert request.url.path == "/mailboxlayer/api/check"

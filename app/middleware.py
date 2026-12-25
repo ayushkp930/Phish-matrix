@@ -1,24 +1,43 @@
-"""Bound resource use and serve the dashboard under a same-origin CSP."""
+"""Bound resource use, enforce origin/CORS/token policy, and serve under a strict CSP."""
 
 import asyncio
+import hmac
+import os
 import time
 from collections import OrderedDict, deque
 from urllib.parse import urlsplit
 
 from starlette.datastructures import Headers, MutableHeaders
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 
 MAX_JSON_BYTES = 128 * 1024
 MAX_CLIENTS = 4096
 SCAN_POSTS = {
     "/api/v1/scan", "/api/v1/email-scan", "/api/v1/html-scan", "/api/v1/bulk-scan",
     "/email-scan", "/bulk-scan", "/cli", "/api/v1/hash-lookup",
+    "/api/v1/whois", "/api/v1/virustotal", "/api/v1/ioc/sync", "/api/v1/artifact-scan",
 }
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
     "img-src 'self'; font-src 'self'; base-uri 'none'; frame-ancestors 'none'; "
     "form-action 'self'; object-src 'none'"
 )
+
+
+def _allowed_origins() -> set[str]:
+    raw = os.getenv("PHISHMATRIX_CORS_ORIGINS", "")
+    allowed = set()
+    for item in raw.split(","):
+        origin = item.strip().rstrip("/")
+        if not origin or origin == "*":
+            continue
+        try:
+            parts = urlsplit(origin)
+            if parts.scheme in {"https", "http"} and parts.netloc and not parts.path and not parts.query and not parts.fragment:
+                allowed.add(f"{parts.scheme}://{parts.netloc.lower()}")
+        except ValueError:
+            continue
+    return allowed
 
 
 class WorkbenchMiddleware:
@@ -44,29 +63,78 @@ class WorkbenchMiddleware:
             await self.app(scope, receive, send)
             return
 
-        async def send_secured(message):
-            if message["type"] == "http.response.start":
-                headers = MutableHeaders(scope=message)
-                headers["Content-Security-Policy"] = CSP
-                headers["X-Content-Type-Options"] = "nosniff"
-                headers["X-Frame-Options"] = "DENY"
-                headers["Referrer-Policy"] = "no-referrer"
-                headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-                if scope["scheme"] == "https":
-                    headers["Strict-Transport-Security"] = "max-age=31536000"
-                if scope["path"].startswith("/api/") or scope["path"] in SCAN_POSTS:
-                    headers["Cache-Control"] = "no-store"
-            await send(message)
-
-        async def deny(status, detail, headers=None):
-            await JSONResponse({"detail": detail}, status_code=status, headers=headers)(scope, receive, send_secured)
-
+        headers = Headers(scope=scope)
+        origin = (headers.get("origin") or "").rstrip("/")
+        origin_norm = origin.lower()
+        allowed = _allowed_origins()
+        cors_match = origin_norm if origin_norm and origin_norm in allowed else None
         path = scope["path"].rstrip("/") or "/"
         method = scope["method"]
+
+        async def send_secured(message):
+            if message["type"] == "http.response.start":
+                out = MutableHeaders(scope=message)
+                out["Content-Security-Policy"] = CSP
+                out["X-Content-Type-Options"] = "nosniff"
+                out["X-Frame-Options"] = "DENY"
+                out["Referrer-Policy"] = "no-referrer"
+                out["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+                if cors_match:
+                    out["Access-Control-Allow-Origin"] = origin
+                    out["Vary"] = "Origin"
+                if scope["scheme"] == "https":
+                    out["Strict-Transport-Security"] = "max-age=31536000"
+                if scope["path"].startswith("/api/") or path in SCAN_POSTS:
+                    out["Cache-Control"] = "no-store"
+            await send(message)
+
+        async def deny(status, detail, extra_headers=None):
+            await JSONResponse({"detail": detail}, status_code=status, headers=extra_headers)(scope, receive, send_secured)
+
+        if method == "OPTIONS" and path in SCAN_POSTS:
+            if cors_match:
+                pre_headers = {
+                    "Access-Control-Allow-Origin": origin,
+                    "Access-Control-Allow-Methods": "POST, OPTIONS",
+                    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+                    "Access-Control-Max-Age": "600",
+                    "Vary": "Origin",
+                }
+                await Response(status_code=204, headers=pre_headers)(scope, receive, send_secured)
+                return
+            await deny(403, "Cross-site preflight rejected.")
+            return
+
         is_scan = path in SCAN_POSTS and (method == "POST" or path == "/cli" and method == "GET")
         if not is_scan:
             await self.app(scope, receive, send_secured)
             return
+
+        if method != "POST" and not (path == "/cli" and method == "GET"):
+            await self.app(scope, receive, send_secured)
+            return
+
+        is_cross_site = headers.get("sec-fetch-site") == "cross-site"
+        same_host = False
+        if origin:
+            try:
+                parts = urlsplit(origin)
+                same_host = parts.netloc.lower() == headers.get("host", "").lower() and parts.scheme == scope["scheme"]
+            except ValueError:
+                await deny(403, "Cross-site scan requests are disabled.")
+                return
+        is_cross_origin = is_cross_site or (bool(origin) and not same_host)
+        if is_cross_origin:
+            if not cors_match:
+                await deny(403, "Cross-site scan requests are disabled.")
+                return
+            token = os.getenv("PHISHMATRIX_API_TOKEN", "").strip()
+            if token:
+                auth = headers.get("authorization", "")
+                supplied = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+                if not supplied or not hmac.compare_digest(supplied.encode("utf-8"), token.encode("utf-8")):
+                    await deny(401, "Missing or invalid API token.", {"WWW-Authenticate": "Bearer"})
+                    return
 
         key = scope["client"][0] if scope.get("client") else "unknown"
         if not self.permit(key, 8 if "bulk-scan" in path else 1):
@@ -76,20 +144,6 @@ class WorkbenchMiddleware:
             await self.app(scope, receive, send_secured)
             return
 
-        headers = Headers(scope=scope)
-        origin = headers.get("origin")
-        if headers.get("sec-fetch-site") == "cross-site":
-            await deny(403, "Cross-site scan requests are disabled.")
-            return
-        if origin:
-            try:
-                parts = urlsplit(origin)
-                same_host = parts.netloc.lower() == headers.get("host", "").lower()
-                if not same_host or parts.scheme not in {"https", "http"}:
-                    raise ValueError()
-            except ValueError:
-                await deny(403, "Cross-site scan requests are disabled.")
-                return
         if headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
             await deny(415, "Send application/json.")
             return

@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none">
+  <defs>
+    <linearGradient id="pmBg" x1="0" y1="0" x2="48" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#0b1120"/>
+    </linearGradient>
+    <linearGradient id="pmStroke" x1="8" y1="8" x2="40" y2="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="55%" stop-color="#1677ff"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="44" height="44" rx="12" fill="url(#pmBg)" stroke="url(#pmStroke)" stroke-width="2"/>
+  <path d="M24 9 37 16.5v15L24 39 11 31.5v-15L24 9Z" stroke="url(#pmStroke)" stroke-width="2.1" stroke-linejoin="round"/>
+  <path d="M17 29V19l7 4.2L31 19v10" stroke="#f8fafc" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M24 23.2V32" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round"/>
+  <circle cx="24" cy="9" r="2.6" fill="#38bdf8"/>
+  <circle cx="37" cy="31.5" r="2.6" fill="#10b981"/>
+  <circle cx="11" cy="31.5" r="2.6" fill="#1677ff"/>
+</svg>

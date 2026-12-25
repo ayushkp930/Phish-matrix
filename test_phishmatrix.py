@@ -52,6 +52,10 @@ def offline_client(monkeypatch):
     monkeypatch.setattr(forensics, "datetime", FixedClock)
     monkeypatch.setattr(forensics, "raw_socket_whois", lambda domain: {})
     monkeypatch.setattr(orchestrator, "lookup_whois_rdap", lookup)
+    async def no_keyless(client, domain, ip, *, offline=False):
+        return {"doh": {"status": "Offline"}, "crtsh": {"status": "Offline"}, "asn": {"status": "Offline"}}
+    monkeypatch.setattr(orchestrator, "query_keyless_enrichment", no_keyless)
+    monkeypatch.setenv("PHISHMATRIX_KEYLESS_INTEL", "0")
     for name in ("PHISHMATRIX_DNS_LOOKUPS", "PHISHMATRIX_INTEL_FILE", "VT_API_KEY", "ABUSECH_AUTH_KEY", "ABUSEIPDB_API_KEY"):
         monkeypatch.delenv(name, raising=False)
     with TestClient(app, client=(f'fixture-{next(CLIENT_IDS)}', 50000)) as client:
@@ -238,11 +242,18 @@ def test_passive_provider_requests_carry_no_submitted_path_or_query(monkeypatch)
     for key in ("VT_API_KEY", "ABUSECH_AUTH_KEY", "ABUSEIPDB_API_KEY"):
         monkeypatch.setenv(key, "fixture")
     monkeypatch.setenv("PHISHMATRIX_VT_SHARE", "1")
+    monkeypatch.setenv("PHISHMATRIX_PUBLIC_INTEL", "0")
     hosts = set()
 
     def respond(request):
+        import base64
         assert "private-secret" not in str(request.url)
         assert b"private-secret" not in request.content
+        if request.url.host == "www.virustotal.com" and request.url.path.startswith("/api/v3/urls/"):
+            uid = request.url.path.rsplit("/", 1)[-1]
+            decoded = base64.urlsafe_b64decode((uid + "=" * (-len(uid) % 4)).encode("ascii")).decode("utf-8")
+            assert decoded == "https://suspicious.com/private-secret"
+            assert "q=" not in decoded
         assert "suspicious.com" != request.url.host
         assert request.url.scheme == "https"
         hosts.add(request.url.host)

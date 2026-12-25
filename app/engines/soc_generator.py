@@ -6,7 +6,7 @@ from hashlib import sha256
 from ipaddress import ip_address
 from uuid import NAMESPACE_URL, uuid5
 
-from app.scoring import VERSION
+from app.scoring import SCHEMA_VERSION, VERSION
 
 HASH_ALGORITHMS = {32: "md5", 40: "sha1", 64: "sha256"}
 
@@ -74,10 +74,18 @@ def case_exports(case_id, timestamp, result, kind, *, host=None, digest=None):
     rule_ids = sorted({item["rule_id"] for item in result["evidence"]})
     event = {
         "@timestamp": timestamp,
+        "schema_version": SCHEMA_VERSION,
         "event": {"id": case_id, "kind": "alert" if verdict in {"MALICIOUS", "SUSPICIOUS", "LIKELY_PHISHING", "HIGH_CONFIDENCE_PHISHING"} else "event",
                   "category": ["threat"], "action": operation, "risk_score": result["risk_score"]},
         "observer": {"product": "PhishMatrix", "version": VERSION},
-        "phishmatrix": {"verdict": verdict, "rule_ids": rule_ids, "findings": {key: True for key in rule_ids}, "artifact_type": kind},
+        "phishmatrix": {
+            "verdict": verdict,
+            "confidence": result.get("confidence", "LOW"),
+            "provenance": result.get("provenance", []),
+            "rule_ids": rule_ids,
+            "findings": {key: True for key in rule_ids},
+            "artifact_type": kind,
+        },
     }
     if host:
         try:

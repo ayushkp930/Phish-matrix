@@ -1,13 +1,16 @@
 """Offline email header and MIME body triage."""
 
 import re
+from datetime import timezone
 from email import policy
 from email.parser import Parser
+from email.utils import parseaddr, parsedate_to_datetime
 from ipaddress import ip_address
 from urllib.parse import unquote, urlsplit
 
 from bs4 import BeautifulSoup
 
+from app.engines.artifacts import inspect_artifact_bytes
 from app.engines.dom_hunter import domain_key, inspect_html
 from app.engines.heuristics import lexical_findings
 from app.historical_intel import historical_url_lookup
@@ -143,6 +146,55 @@ def html_parts(text, ev, links):
     return soup.get_text(" ", strip=False)
 
 
+def inspect_received_chain(msg, ev):
+    headers = msg.get_all("Received", [])
+    if not headers:
+        return []
+    hops = []
+    prev_dt = None
+    for idx, raw in enumerate(reversed([str(h) for h in headers][:20]), 1):
+        from_m = re.search(r"\bfrom\s+([^\s(;]+)", raw, re.I)
+        by_m = re.search(r"\bby\s+([^\s(;]+)", raw, re.I)
+        ip_m = re.search(r"\[(\d{1,3}(?:\.\d{1,3}){3}|[a-f0-9:]{3,})\]", raw, re.I)
+        date_str = raw.rsplit(";", 1)[-1].strip() if ";" in raw else ""
+        dt = None
+        if date_str:
+            try:
+                parsed = parsedate_to_datetime(date_str)
+                dt = parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError, OverflowError):
+                pass
+        delay_s = None
+        if dt is not None and prev_dt is not None:
+            delay_s = int((dt - prev_dt).total_seconds())
+            if delay_s > 86400 or delay_s < -3600:
+                ev.add(
+                    "EMAIL_RECEIVED_DELAY_ANOMALY",
+                    "Received chain",
+                    f"Hop {idx}: {delay_s}s delta",
+                    detail=f"Inter-hop delay of {delay_s} seconds between Received hops indicates skew or replay.",
+                )
+        if dt is not None:
+            prev_dt = dt
+        ip_val = ip_m.group(1) if ip_m else None
+        if ip_val:
+            try:
+                parsed_ip = ip_address(ip_val)
+                if not parsed_ip.is_global and not by_m:
+                    ev.add("EMAIL_RECEIVED_FORGED_HOP", "Received chain", ip_val, detail="Non-public Received hop without receiving MTA host.")
+            except ValueError:
+                pass
+        hops.append({
+            "index": idx,
+            "from_host": printable(from_m.group(1), 120) if from_m else None,
+            "by_host": printable(by_m.group(1), 120) if by_m else None,
+            "ip": ip_val,
+            "timestamp": dt.isoformat() if dt else None,
+            "delay_seconds": delay_s,
+        })
+    return hops
+
+
 def analyze_raw_email(raw_email: str, *, trusted_authserv_id=None) -> dict:
     # A pasted paragraph beginning with e.g. "Invoice:" is prose unless mail headers follow.
     header_block = re.split(r"\r?\n\r?\n", raw_email.lstrip("\r\n"), maxsplit=1)[0]
@@ -152,7 +204,7 @@ def analyze_raw_email(raw_email: str, *, trusted_authserv_id=None) -> dict:
     brands, enterprise = protected_names()
     raw_subject = str(msg.get("Subject", ""))
     prose = [("Subject", raw_subject)]
-    attachments, links = [], {}
+    attachments, attachment_checks, links = [], [], {}
     for part in message_parts(msg):
         filename = part.get_filename()
         if part.get_content_type() == "message/rfc822":
@@ -162,6 +214,15 @@ def analyze_raw_email(raw_email: str, *, trusted_authserv_id=None) -> dict:
         if filename or part.get_content_disposition() == "attachment":
             filename = filename or "Unnamed attachment"
             inspect_filename(ev, filename, canonical_text(raw_subject))
+            try:
+                raw_bytes = part.get_payload(decode=True)
+                if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
+                    check = inspect_artifact_bytes(bytes(raw_bytes)[:262144], filename=filename, declared_mime=part.get_content_type())
+                    attachment_checks.append(check)
+                    if check["mismatch"]:
+                        ev.add("EMAIL_MAGIC_BYTES_MISMATCH", "Attachment magic bytes", f"{filename}: {check['detected_type']}", detail=check["mismatch_reason"])
+            except Exception:
+                pass
             attachments.append(printable(filename, 120))
             continue
         if part.get_content_type() not in {"text/plain", "text/html"}:
@@ -184,6 +245,26 @@ def analyze_raw_email(raw_email: str, *, trusted_authserv_id=None) -> dict:
     shown = [inspect_link(ev, url, brands) for url in list(links)[:100]]
     inspect_prose(ev, prose, bool(attachments), requests_credential_reply, urgent_credential_deadline)
     claims, aligned, verified = inspect_headers(ev, msg, brands, enterprise, trusted_authserv_id)
+    hop_chain = inspect_received_chain(msg, ev)
+    from_addr = parseaddr(str(msg.get("From", "")))[1]
+    reply_addr = parseaddr(str(msg.get("Reply-To", "")))[1]
+    ret_addr = parseaddr(str(msg.get("Return-Path", "")))[1]
+    msgid_raw = str(msg.get("Message-ID", "")).strip().strip("<>")
+    from_dom = domain_key(decode_host(from_addr.rpartition("@")[2])) if "@" in from_addr else None
+    reply_dom = domain_key(decode_host(reply_addr.rpartition("@")[2])) if "@" in reply_addr else None
+    ret_dom = domain_key(decode_host(ret_addr.rpartition("@")[2])) if "@" in ret_addr else None
+    msgid_dom = domain_key(decode_host(msgid_raw.rpartition("@")[2])) if "@" in msgid_raw else None
+    if from_dom and msgid_dom and from_dom != msgid_dom:
+        ev.add("EMAIL_MSGID_MISMATCH", "Message-ID", msgid_dom, detail=f"Message-ID domain {msgid_dom} differs from From domain {from_dom}.")
+    alignment_matrix = {
+        "from_domain": from_dom,
+        "reply_to_domain": reply_dom,
+        "return_path_domain": ret_dom,
+        "message_id_domain": msgid_dom,
+        "spf_aligned": "spf" in aligned,
+        "dkim_aligned": "dkim" in aligned,
+        "dmarc_aligned": "dmarc" in aligned,
+    }
     mismatch = ev.rows.get("EMAIL_LINK_MISMATCH")
     independent = any(row["points"] >= 18 and row["rule_id"] != "EMAIL_LINK_MISMATCH" for row in ev.rows.values())
     if mismatch and not independent:
@@ -197,9 +278,10 @@ def analyze_raw_email(raw_email: str, *, trusted_authserv_id=None) -> dict:
         advice.insert(0, "Hold the payment change and call the vendor or executive using a number already on file.")
     if ev.rows.keys() & {"EMAIL_CREDENTIAL_REPLY", "EMAIL_CREDENTIAL_DEADLINE"}:
         advice.insert(0, "Verify the request through your normal IT portal or help desk.")
-    return {**result, "analysis_scope": scope, "subject": printable(raw_subject or "No subject"),
+    return {**result, "schema_version": "2.0", "analysis_scope": scope, "subject": printable(raw_subject or "No subject"),
             "from": printable(msg.get("From", "")), "reply_to": printable(msg.get("Reply-To", "")),
             "return_path": printable(msg.get("Return-Path", "")), "authentication_claims": claims,
             "claimed_alignment": aligned, "authentication_verified": bool(verified),
+            "alignment_matrix": alignment_matrix, "hop_chain": hop_chain, "attachment_checks": attachment_checks[:12],
             "extracted_urls": list(dict.fromkeys(url for url in shown if url))[:12], "attachments": attachments[:12],
             "alerts": result["triggers"], "recommendations": advice}
