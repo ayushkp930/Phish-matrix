@@ -591,17 +591,23 @@ function pushHistory(result) {
   updateCommandCenterWidgets();
 }
 
-function updatePostureBar(score) {
+function updatePostureBar(score, verdict = "") {
   const bar = $("posture-segments");
   if (!bar) return;
   const cells = [...bar.querySelectorAll("i")];
   const healthy = Math.max(0, Math.min(10, Math.round((100 - score) / 10)));
-  const cls = score >= 70 ? "on-red" : score >= 25 ? "on-amber" : "on-green";
+  const isUnverified = verdict === "INCONCLUSIVE" && score < 25;
+  const cls = score >= 70 ? "on-red" : score >= 25 || isUnverified ? "on-amber" : "on-green";
   cells.forEach((cell, idx) => {
     cell.className = idx < healthy ? cls : "";
   });
   if ($("posture-label")) {
-    $("posture-label").textContent = score >= 70 ? "High exposure" : score >= 25 ? "Elevated risk" : "Nominal posture";
+    $("posture-label").textContent =
+      score >= 70 ? "High exposure" :
+      score >= 25 ? "Elevated risk" :
+      verdict === "LOW_SIGNAL" ? "Low signal" :
+      isUnverified ? "Unverified" :
+      "Nominal posture";
   }
 }
 
@@ -621,8 +627,8 @@ function updateCommandCenterWidgets() {
   let crit = 0;
   for (const item of hist) {
     if (["MALICIOUS", "HIGH_CONFIDENCE_PHISHING", "LIKELY_PHISHING"].includes(item.verdict)) crit += 1;
-    else if (["SUSPICIOUS", "LOW_SIGNAL"].includes(item.verdict)) warn += 1;
-    else clean += 1;
+    else if (["SUSPICIOUS", "LOW_SIGNAL"].includes(item.verdict) || (item.verdict === "INCONCLUSIVE" && (item.score > 0 || item.result?.dataset_model?.flagged))) warn += 1;
+    else if (["CLEAN", "TRUSTED_ROOT"].includes(item.verdict)) clean += 1;
   }
   if ($("kpi-clean")) $("kpi-clean").textContent = String(clean);
   if ($("kpi-warn")) $("kpi-warn").textContent = String(warn);
@@ -658,7 +664,9 @@ function updateCommandCenterWidgets() {
         ...hist.slice(0, 4).map((item) => {
           const isCrit = ["MALICIOUS", "HIGH_CONFIDENCE_PHISHING", "LIKELY_PHISHING"].includes(item.verdict);
           const isWarn = ["SUSPICIOUS", "LOW_SIGNAL"].includes(item.verdict);
-          const tagCls = isCrit ? "status-tag crit" : isWarn ? "status-tag warn" : "status-tag";
+          const isSafe = ["CLEAN", "TRUSTED_ROOT"].includes(item.verdict);
+          const tagCls = isCrit ? "status-tag crit" : isWarn || !isSafe ? "status-tag warn" : "status-tag";
+          const tagText = isCrit ? "ALERT" : isWarn ? "REVIEW" : isSafe ? "SAFE" : "UNKNOWN";
           return el(
             "li",
             {},
@@ -668,7 +676,7 @@ function updateCommandCenterWidgets() {
               el("strong", {}, `LOCAL ⇄ ${String(item.label).slice(0, 22)}`),
               el("small", {}, `${item.result.kind.toUpperCase()} · ${item.result.confidence ? `${item.result.confidence} conf` : `score ${item.score}`}`),
             ),
-            el("span", { className: tagCls }, isCrit ? "ALERT" : isWarn ? "REVIEW" : "SAFE"),
+            el("span", { className: tagCls }, tagText),
           );
         }),
       );
@@ -832,7 +840,7 @@ function renderResult(result) {
   renderRules(result);
   if ($("nav-evidence-count")) $("nav-evidence-count").textContent = String((result.evidence || []).length);
   if (typeof result.risk_score === "number") {
-    updatePostureBar(result.risk_score);
+    updatePostureBar(result.risk_score, result.verdict);
     if (["MALICIOUS", "HIGH_CONFIDENCE_PHISHING", "LIKELY_PHISHING"].includes(result.verdict)) {
       showAlertToast("Critical threat detected", `${verdictLabel(result.verdict)} (${result.risk_score}/100) — review evidence immediately.`);
     } else if (result.verdict === "SUSPICIOUS") {

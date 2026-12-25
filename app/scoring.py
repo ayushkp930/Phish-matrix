@@ -25,6 +25,7 @@ RULES = {
     "URL_HIGH_ENTROPY_SUBDOMAIN": ("High-entropy subdomain paired with a credential lure", "lexical", 14, "T1566.002"),
     "URL_EMBEDDED_URL_LURE": ("Path embeds an external URL with a lure", "lexical", 16, "T1566.002"),
     "URL_AT_AUTHORITY": ("URL contains @ authority obfuscation", "lexical", 24, "T1566.002"),
+    "ML_HIGH_RISK_URL": ("Local URL ML model flagged high phishing/defacement risk", "lexical", 12, None),
     "TI_HASH_LISTED": ("Exact hash listed in MalShare, local IOC feed, or VirusTotal", "file_reputation", 35, None),
     "TI_HASH_VT_CONFIRMED": ("File hash flagged by multiple VirusTotal engines", "file_reputation", 70, "T1204"),
     "TI_URL_EXACT": ("Current exact URL reputation match", "url_reputation", 75, "T1566.002"),
@@ -88,6 +89,7 @@ ANALYST_NOTES = {
     "HTML_OBFUSCATED_JS": "Minified libraries rarely combine eval/Function with atob/fromCharCode.",
     "EMAIL_MAGIC_BYTES_MISMATCH": "File bytes contradict the claimed type — quarantine and inspect safely.",
     "FILE_MAGIC_MISMATCH": "Magic-byte spoofing is a high-signal malware delivery technique.",
+    "ML_HIGH_RISK_URL": "High-confidence structural ML flag (>= 0.90); corroborate with live reputation and registration age.",
 }
 CAPS = {
     "file_reputation": 70,

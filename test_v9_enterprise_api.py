@@ -128,3 +128,23 @@ def test_urlhaus_download_cap_uses_larger_limit(monkeypatch):
     assert len(parsed) == 1
     assert parsed[0]["value"] == "http://bad.example/x"
     assert sync_feeds.MAX_URLHAUS_BYTES > sync_feeds.MAX_FEED_BYTES
+
+
+def test_ml_high_risk_scores_kaggle_defacement_without_flagging_benign_http():
+    import asyncio
+    from app.orchestrator import investigate_target
+
+    defac = asyncio.run(investigate_target("http://www.garage-pirenne.be/index.php", offline=True))
+    assert defac["dataset_model"]["score"] >= 0.90
+    assert defac["risk_score"] >= 12
+    assert any(item["rule_id"] == "ML_HIGH_RISK_URL" for item in defac["evidence"])
+
+    phish = asyncio.run(investigate_target("br-icloud.com.br", offline=True))
+    assert phish["verdict"] == "SUSPICIOUS"
+    assert phish["risk_score"] >= 30
+
+    http_benign = asyncio.run(investigate_target("http://example.com/", offline=True))
+    assert not any(item["rule_id"] == "ML_HIGH_RISK_URL" for item in http_benign["evidence"])
+
+    archived_benign = asyncio.run(investigate_target("bopsecrets.org/rexroth/cr/1.htm", offline=True))
+    assert archived_benign["risk_score"] == 0

@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit
 from uuid import uuid4
 from hashlib import sha256
+from ipaddress import ip_address
 
 import httpx
 
@@ -165,6 +166,26 @@ async def investigate_target(raw_input: str, *, offline: bool = False) -> dict:
         all(item.rule_id == "TI_HISTORICAL_BENIGN" for item in findings)
         and not target["has_fragment"] and is_whitelisted_domain(domain, url)
     )
+    def _is_ip_literal(host: str) -> bool:
+        try:
+            ip_address(host)
+            return True
+        except ValueError:
+            return False
+
+    if (
+        model
+        and model.get("flagged")
+        and model.get("score", 0) >= 0.90
+        and not _is_ip_literal(domain)
+        and not is_allowlist_candidate
+        and historical["status"] != "Archived benign match"
+    ):
+        findings.append(finding(
+            "ML_HIGH_RISK_URL",
+            "Kaggle URL ML model",
+            f"Structural URL risk score {model['score'] * 100:.1f}% (threshold {model['threshold'] * 100:.1f}%).",
+        ))
 
     allowlisted = False
     whois = unknown_registration(domain)
