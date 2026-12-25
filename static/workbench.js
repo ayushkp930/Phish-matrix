@@ -409,7 +409,11 @@ async function refreshIocStatus() {
     const resp = await fetch(`${state.apiBase}/api/v1/ioc/status`);
     if (!resp.ok) return;
     const tel = await resp.json();
-    $("ioc-last-sync").textContent = tel.last_synced ? `Synced ${String(tel.last_synced).slice(0, 16).replace("T", " ")}Z` : "Not synced yet";
+    if (tel.sync_in_progress) {
+      $("ioc-last-sync").textContent = "Syncing…";
+    } else {
+      $("ioc-last-sync").textContent = tel.last_synced ? `Synced ${String(tel.last_synced).slice(0, 16).replace("T", " ")}Z` : "Not synced yet";
+    }
     const totalIocs = (tel.total_iocs ?? 0) + (tel.total_cidrs ?? 0);
     if ($("top-ioc-pill")) $("top-ioc-pill").textContent = `IOCs ${totalIocs}`;
     $("ioc-stats").replaceChildren(
@@ -420,7 +424,10 @@ async function refreshIocStatus() {
         ["Bloom Keys", String(tel.bloom_size ?? 0)],
       ].map(([k, v]) => el("div", {}, el("dt", {}, k), el("dd", {}, v))),
     );
-  } catch {}
+    return tel;
+  } catch {
+    return null;
+  }
 }
 
 function renderVtCard(result) {
@@ -1042,7 +1049,12 @@ function wireControls() {
     $("sync-feeds-btn").disabled = true;
     $("ioc-last-sync").textContent = "Syncing…";
     try {
-      await apiPost("/api/v1/ioc/sync", {});
+      await apiPost("/api/v1/ioc/sync", { background: true });
+      for (let i = 0; i < 36; i += 1) {
+        await new Promise((r) => setTimeout(r, 2500));
+        const tel = await refreshIocStatus();
+        if (tel && !tel.sync_in_progress) break;
+      }
       await refreshIocStatus();
     } catch (err) {
       showError(err.message);

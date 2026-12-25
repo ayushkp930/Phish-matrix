@@ -315,4 +315,14 @@ async def additional_lookups(client, url, host, ip, scope):
     isolated = [bounded_lookup(job, provider("Unavailable", scope=results.get(name, {}).get("scope", scope)))
                 for name, job in jobs.items()]
     results.update(zip(jobs, await asyncio.gather(*isolated), strict=True))
+    if (
+        ip
+        and "internetdb" not in results
+        and os.getenv("PHISHMATRIX_PUBLIC_INTEL") == "1"
+        and results.get("shodan", {}).get("status") in {"Access denied", "Unavailable"}
+    ):
+        results["internetdb"] = await bounded_lookup(
+            lookup(client, f"https://internetdb.shodan.io/{ip}", "ip", parse_shodan),
+            provider("Unavailable", scope="ip"),
+        )
     return results

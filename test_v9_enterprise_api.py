@@ -64,3 +64,67 @@ def test_health_metrics_ioc_status_kev_and_artifact_scan(tmp_path, monkeypatch):
         prom = client.get("/metrics?format=prom")
         assert prom.status_code == 200
         assert "phishmatrix_scans_total" in prom.text
+
+
+def test_background_ioc_sync_returns_202_without_blocking(tmp_path, monkeypatch):
+    import threading
+    import sync_feeds
+
+    done = threading.Event()
+    monkeypatch.setenv("PHISHMATRIX_IOC_DB", str(tmp_path / "bg-ioc.db"))
+
+    def fake_sync(*, db_path, feeds, timeout_s):
+        done.set()
+        return {"feeds": {}, "telemetry": {}}
+
+    monkeypatch.setattr(sync_feeds, "sync_all", fake_sync)
+    with make_client() as client:
+        resp = client.post("/api/v1/ioc/sync", json={"background": True})
+        assert resp.status_code == 202
+        assert resp.json()["status"] == "syncing"
+        assert done.wait(timeout=3.0)
+        status = client.get("/api/v1/ioc/status").json()
+        assert "sync_in_progress" in status
+
+
+def test_shodan_403_falls_back_to_internetdb(monkeypatch):
+    import asyncio
+    import httpx
+    from app.engines.legacy_intel import additional_lookups
+
+    monkeypatch.setenv("SHODAN_API_KEY", "fixture-free-tier")
+    monkeypatch.setenv("PHISHMATRIX_PUBLIC_INTEL", "1")
+    seen_hosts = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_hosts.append(request.url.host)
+        if request.url.host == "api.shodan.io":
+            return httpx.Response(403, json={"error": "Requires membership"})
+        if request.url.host == "internetdb.shodan.io":
+            return httpx.Response(200, json={"ports": [80, 443]})
+        return httpx.Response(503)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await additional_lookups(client, "https://example.org/", "example.org", "93.184.216.34", "domain")
+
+    out = asyncio.run(run())
+    assert "api.shodan.io" in seen_hosts
+    assert "internetdb.shodan.io" in seen_hosts
+    assert out["shodan"]["status"] == "Access denied"
+    assert out["internetdb"]["status"] == "Observed"
+
+
+def test_urlhaus_download_cap_uses_larger_limit(monkeypatch):
+    import io
+    import zipfile
+    import sync_feeds
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("recent.csv", "1,2026-12-25,http://bad.example/x,online\n")
+    decoded = sync_feeds._decode_possible_zip(buf.getvalue())
+    parsed = sync_feeds._parse_urlhaus_csv(decoded, 48)
+    assert len(parsed) == 1
+    assert parsed[0]["value"] == "http://bad.example/x"
+    assert sync_feeds.MAX_URLHAUS_BYTES > sync_feeds.MAX_FEED_BYTES

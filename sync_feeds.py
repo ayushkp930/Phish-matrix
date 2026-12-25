@@ -18,6 +18,7 @@ from app.config import load_settings
 from app.ioc_store import IOCStore
 
 MAX_FEED_BYTES = 20 * 1024 * 1024
+MAX_URLHAUS_BYTES = 64 * 1024 * 1024
 MAX_RECORDS_PER_FEED = 50_000
 
 FEED_URLS = {
@@ -43,7 +44,7 @@ FEED_META = {
 }
 
 
-def _download_bytes(url: str, timeout_s: float = 15.0) -> bytes:
+def _download_bytes(url: str, timeout_s: float = 15.0, max_bytes: int = MAX_FEED_BYTES) -> bytes:
     if not url.startswith("https://"):
         raise ValueError("Feed URL must use HTTPS.")
     last_err: Exception | None = None
@@ -55,8 +56,8 @@ def _download_bytes(url: str, timeout_s: float = 15.0) -> bytes:
                     buf = bytearray()
                     for chunk in resp.iter_bytes(32768):
                         buf.extend(chunk)
-                        if len(buf) > MAX_FEED_BYTES:
-                            raise ValueError("Feed exceeded 20 MiB download cap.")
+                        if len(buf) > max_bytes:
+                            raise ValueError(f"Feed exceeded {max_bytes // (1024 * 1024)} MiB download cap.")
                     return bytes(buf)
         except (httpx.HTTPError, TimeoutError, OSError) as err:
             last_err = err
@@ -151,15 +152,18 @@ def _parse_urlhaus_csv(text: str, ttl_hours: int) -> list[dict]:
     return out
 
 
-def _parse_threatfox_csv(raw: bytes, ttl_hours: int) -> list[dict]:
+def _decode_possible_zip(raw: bytes) -> str:
     if raw[:2] == b"PK":
         with zipfile.ZipFile(io.BytesIO(raw)) as zf:
             name = next((n for n in zf.namelist() if n.endswith(".csv")), None)
             if not name:
-                return []
-            text = zf.read(name).decode("utf-8", errors="replace")
-    else:
-        text = raw.decode("utf-8", errors="replace")
+                return ""
+            return zf.read(name).decode("utf-8", errors="replace")
+    return raw.decode("utf-8", errors="replace")
+
+
+def _parse_threatfox_csv(raw: bytes, ttl_hours: int) -> list[dict]:
+    text = _decode_possible_zip(raw)
     exp = (datetime.now(timezone.utc) + timedelta(hours=ttl_hours)).isoformat()
     lines = [ln for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
     out = []
@@ -224,7 +228,8 @@ def sync_all(
                     continue
                 url = f"https://threatfox-api.abuse.ch/v2/files/exports/{auth_key}/full.csv.zip"
 
-            raw = local.read_bytes() if local else _download_bytes(url, timeout_s=timeout_s)
+            cap = MAX_URLHAUS_BYTES if feed_id == "urlhaus" else MAX_FEED_BYTES
+            raw = local.read_bytes() if local else _download_bytes(url, timeout_s=timeout_s, max_bytes=cap)
             if feed_id == "openphish":
                 count = store.replace_feed(label, _parse_url_lines(raw.decode("utf-8", errors="replace"), "phishing", ttl), ttl_hours=ttl, status="ok", url=url)
             elif feed_id == "phishing_db_links":
@@ -241,7 +246,7 @@ def sync_all(
             elif feed_id == "sslbl":
                 count = store.replace_feed(label, _parse_csv_ips(raw.decode("utf-8", errors="replace"), "ssl_blacklist", ttl, "sslbl"), ttl_hours=ttl, status="ok", url=url)
             elif feed_id == "urlhaus":
-                count = store.replace_feed(label, _parse_urlhaus_csv(raw.decode("utf-8", errors="replace"), ttl), ttl_hours=ttl, status="ok", url="https://urlhaus-api.abuse.ch/")
+                count = store.replace_feed(label, _parse_urlhaus_csv(_decode_possible_zip(raw), ttl), ttl_hours=ttl, status="ok", url="https://urlhaus-api.abuse.ch/")
             elif feed_id == "threatfox":
                 count = store.replace_feed(label, _parse_threatfox_csv(raw, ttl), ttl_hours=ttl, status="ok", url="https://threatfox-api.abuse.ch/")
             else:

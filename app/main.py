@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import re
+import threading
 import time
 from base64 import b64decode, b64encode
 from datetime import datetime, timezone
@@ -86,6 +87,11 @@ class ArtifactScanRequest(BaseModel):
 
 class IocSyncRequest(BaseModel):
     feeds: list[str] | None = None
+    background: bool = False
+
+
+_SYNC_LOCK = threading.Lock()
+_SYNC_STATE: dict = {"in_progress": False, "started_at": None, "last_error": None}
 
 
 class EmailScanRequest(BaseModel):
@@ -162,13 +168,50 @@ async def api_metrics(format: str = "json"):
 
 @app.get("/api/v1/ioc/status")
 async def api_ioc_status():
-    return await asyncio.to_thread(lambda: _store().telemetry())
+    tel = await asyncio.to_thread(lambda: _store().telemetry())
+    with _SYNC_LOCK:
+        tel["sync_in_progress"] = bool(_SYNC_STATE["in_progress"])
+        tel["sync_started_at"] = _SYNC_STATE["started_at"]
+    return tel
+
+
+def _run_background_sync(db_path: Path, feeds: list[str] | None, timeout_s: float) -> None:
+    try:
+        sync_feeds.sync_all(db_path=db_path, feeds=feeds, timeout_s=timeout_s)
+        with _SYNC_LOCK:
+            _SYNC_STATE["last_error"] = None
+    except Exception as err:
+        LOG.warning("background feed sync failed: %s", type(err).__name__)
+        with _SYNC_LOCK:
+            _SYNC_STATE["last_error"] = str(err)[:160]
+    finally:
+        with _SYNC_LOCK:
+            _SYNC_STATE["in_progress"] = False
 
 
 @app.post("/api/v1/ioc/sync")
 async def api_ioc_sync(req: IocSyncRequest | None = None):
     feeds = req.feeds if req else None
+    background = bool(req and req.background)
     settings = load_settings()
+    if background:
+        with _SYNC_LOCK:
+            if _SYNC_STATE["in_progress"]:
+                return JSONResponse(
+                    {"status": "syncing", "started_at": _SYNC_STATE["started_at"]},
+                    status_code=202,
+                )
+            _SYNC_STATE["in_progress"] = True
+            _SYNC_STATE["started_at"] = datetime.now(timezone.utc).isoformat()
+            _SYNC_STATE["last_error"] = None
+            started_at = _SYNC_STATE["started_at"]
+        thread = threading.Thread(
+            target=_run_background_sync,
+            args=(settings.ioc_db_path, feeds, settings.feed_timeout_s),
+            daemon=True,
+        )
+        thread.start()
+        return JSONResponse({"status": "syncing", "started_at": started_at}, status_code=202)
     return await asyncio.to_thread(sync_feeds.sync_all, db_path=settings.ioc_db_path, feeds=feeds, timeout_s=settings.feed_timeout_s)
 
 
